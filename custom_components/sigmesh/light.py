@@ -189,20 +189,20 @@ class MeshLight(LightEntity):
             raise HomeAssistantError(f"{self.name or self.key}: no answer from the mesh ({err})") from err
 
     async def async_turn_on(self, **kwargs: Any) -> None:
+        # Tuya SIG Mesh lights ignore Light CTL Set (they answer with a vendor
+        # message), so brightness and temperature go as separate messages.
         tr = _transition(kwargs)
-        lightness = None
-        if ATTR_BRIGHTNESS in kwargs:
-            lightness = max(1, round(kwargs[ATTR_BRIGHTNESS] * 65535 / 255))
         kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
-        if self._ctl and kelvin is not None:
-            kelvin = max(self._attr_min_color_temp_kelvin, min(self._attr_max_color_temp_kelvin, int(kelvin)))
-            lv = lightness or self._lightness or 0xFFFF
-            await self._cmd(mc.OP_CTL_SET, struct.pack("<HHhB", lv, kelvin, 0, self._next_tid()) + tr, mc.OP_CTL_STATUS)
-        elif lightness is not None and (self._lightness_model or self._ctl):
+        if ATTR_BRIGHTNESS in kwargs and (self._lightness_model or self._ctl):
+            lightness = max(1, round(kwargs[ATTR_BRIGHTNESS] * 65535 / 255))
             await self._cmd(mc.OP_LIGHTNESS_SET, struct.pack("<HB", lightness, self._next_tid()) + tr,
                             mc.OP_LIGHTNESS_STATUS)
-        else:
+        elif not self.is_on or kelvin is None:
             await self._cmd(mc.OP_ONOFF_SET, bytes([1, self._next_tid()]) + tr, mc.OP_ONOFF_STATUS)
+        if self._ctl and kelvin is not None:
+            kelvin = max(self._attr_min_color_temp_kelvin, min(self._attr_max_color_temp_kelvin, int(kelvin)))
+            await self._cmd(mc.OP_CTL_TEMP_SET, struct.pack("<HhB", kelvin, 0, self._next_tid()) + tr,
+                            mc.OP_CTL_TEMP_STATUS)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._cmd(mc.OP_ONOFF_SET, bytes([0, self._next_tid()]) + _transition(kwargs), mc.OP_ONOFF_STATUS)

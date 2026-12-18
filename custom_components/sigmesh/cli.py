@@ -8,7 +8,10 @@ Commands:
   selftest                   check crypto against Mesh spec sample data
   scan [secs]                list mesh nodes the proxy hears (UNPROVISIONED / ours / foreign)
   provision <MAC> <name>     provision an unprovisioned node (advertising 0x1827) into our network
-  configure <MAC>            read composition data, add the AppKey, bind light models
+  configure <MAC>            read composition data, add the AppKey, bind light models, set publication
+  adopt [secs] [MAC...]      provision + configure every unprovisioned node heard (names from names.json
+                             next to the state file: {"DC:23:..": "Corridor1"})
+  raw <MAC> <dst:hex>...     send raw access messages (prefix dev: for device key), print replies
   get <MAC>                  read OnOff / Lightness / CTL state
   onoff <MAC> <0|1>          Generic OnOff Set
 
@@ -181,12 +184,15 @@ class Link:
 
 
 # ---------------------------------------------------------------- provisioning
-async def provision(c, store: mc.StateStore, mac: str, name: str) -> None:
+async def provision(c, store: mc.StateStore, mac: str, name: str, seen: dict | None = None) -> None:
     key = mac_key(mac)
-    found = await scan(c, 30, key)
-    if key not in found or 0x1827 not in found[key]["sd"]:
-        sys.exit(f"{key} not heard as unprovisioned (0x1827) within 30 s; power-cycle it to reopen pairing")
-    print("found", key, "rssi", found[key]["rssi"])
+    if seen is None:
+        found = await scan(c, 30, key)
+        if key not in found or 0x1827 not in found[key]["sd"]:
+            sys.exit(f"{key} not heard as unprovisioned (0x1827) within 30 s; power-cycle it to reopen pairing")
+        seen = found[key]
+    found = {key: seen}
+    print("found", key, name, "rssi", found[key]["rssi"])
     link = Link(c, key, found[key]["type"])
     await link.open(0x1827)
 
@@ -247,13 +253,25 @@ async def provision(c, store: mc.StateStore, mac: str, name: str) -> None:
 
 # ---------------------------------------------------------------- connected node commands
 async def connect_node(c, store: mc.StateStore, mac: str):
+    """Connect to the mesh for talking to `mac`: through that node, else through another of ours."""
     key = mac_key(mac)
     node = store.nodes[key]
     found = await scan(c, 20, key)
-    if key in found:
-        print("heard", key, "rssi", found[key]["rssi"])
-    link = Link(c, key, node.get("addr_type", 0))
-    await link.open(0x1828)
+    others = sorted((k for k, v in found.items() if k != key and k in store.nodes and 0x1828 in v["sd"]),
+                    key=lambda k: -found[k]["rssi"])
+    link = None
+    for cand in ([key] if key in found else []) + others[:3]:
+        print("connecting through", cand, store.nodes[cand].get("name"), "rssi", found[cand]["rssi"])
+        link = Link(c, cand, store.nodes[cand].get("addr_type", 0))
+        try:
+            await link.open(0x1828)
+            break
+        except Exception as err:  # noqa: BLE001
+            print("  failed:", err)
+            await link.close()
+            link = None
+    if link is None:
+        raise RuntimeError("no node of our mesh reachable")
     net = mc.MeshNetwork(store, link.send)
 
     async def pump():
@@ -292,6 +310,15 @@ async def configure(c, store, mac):
             for v in e["vendor"]:
                 p = await net.request(ua, b"\x80\x3D" + struct.pack("<HHI", ua + i, 0, v), mc.OP_MODEL_APP_STATUS, devkey=dk)
                 print(f"  bind vendor {v:#010x} on element {i}: status {p[0]}")
+        # Publish state changes to us, so HA sees wall-switch / power changes at once.
+        for addr, mod in bound:
+            if mod in (mc.MODEL_ONOFF_SRV, mc.MODEL_LIGHTNESS_SRV, mc.MODEL_CTL_SRV, mc.MODEL_CTL_TEMP_SRV):
+                par = struct.pack("<HHHBBBH", addr, mc.PROVISIONER_ADDR, 0, 5, 0, 0, mod)
+                try:
+                    p = await net.request(ua, b"\x03" + par, mc.OP_PUBLICATION_STATUS, devkey=dk)
+                    print(f"  publish {mod:#06x} -> {mc.PROVISIONER_ADDR:#06x}: status {p[0]}")
+                except TimeoutError:
+                    print(f"  publish {mod:#06x}: no answer")
         rng = None
         if any(m == mc.MODEL_CTL_SRV for _a, m in bound):
             try:
@@ -331,6 +358,59 @@ async def onoff(c, store, mac, val):
         await link.close()
 
 
+def load_names(path: str) -> dict:
+    try:
+        with open(path) as f:
+            return {mac_key(k): v for k, v in json.load(f).items()}
+    except FileNotFoundError:
+        return {}
+
+
+async def adopt(c, store, secs: float, names: dict, only: list[str]) -> None:
+    """Provision every unprovisioned node heard, then configure them all."""
+    found = await scan(c, secs)
+    todo = sorted(((k, v) for k, v in found.items() if 0x1827 in v["sd"] and (not only or k in only)),
+                  key=lambda kv: -kv[1]["rssi"])
+    if not todo:
+        print("no unprovisioned nodes heard")
+        return
+    print("unprovisioned:", ", ".join(f"{k} {names.get(k, '?')} {v['rssi']}" for k, v in todo))
+    done = []
+    for key, seen in todo:
+        name = names.get(key, f"Mesh {key[-4:]}")
+        try:
+            await provision(c, store, key, name, seen)
+            done.append(key)
+        except Exception as err:  # noqa: BLE001
+            print(f"  provisioning {key} {name} failed: {err}")
+    await asyncio.sleep(5)
+    for key in done:
+        for attempt in range(2):
+            try:
+                await configure(c, store, key)
+                break
+            except Exception as err:  # noqa: BLE001
+                print(f"  configure {key} failed (attempt {attempt + 1}): {err}")
+                await asyncio.sleep(5)
+    print(f"adopted {len(done)} of {len(todo)}. Reload the SIG Mesh integration entry.")
+
+
+async def raw(c, store, mac, msgs):
+    """Send access messages (dst:hexpayload, 'dev:' prefix = device key) and print every reply for 3 s each."""
+    net, link, node = await connect_node(c, store, mac)
+    net.status_callbacks.append(lambda src, op, p: print(f"  <- {src:#06x} op {op:#06x} {p.hex()}"))
+    try:
+        for m in msgs:
+            dev = m.startswith("dev:")
+            dst, hx = m.removeprefix("dev:").split(":")
+            print(f"-> {dst} {hx}")
+            await net.send_access(int(dst, 16), bytes.fromhex(hx),
+                                  devkey=bytes.fromhex(node["devkey"]) if dev else None)
+            await asyncio.sleep(3)
+    finally:
+        await link.close()
+
+
 async def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--state", default="/config/sigmesh/state.json")
@@ -364,6 +444,11 @@ async def main() -> None:
             await configure(c, store, a.args[0])
         elif a.cmd == "get":
             await get(c, store, a.args[0])
+        elif a.cmd == "adopt":
+            names = load_names(os.path.join(os.path.dirname(a.state), "names.json"))
+            await adopt(c, store, float(a.args[0]) if a.args else 40, names, [mac_key(m) for m in a.args[1:]])
+        elif a.cmd == "raw":
+            await raw(c, store, a.args[0], a.args[1:])
         elif a.cmd == "onoff":
             await onoff(c, store, a.args[0], int(a.args[1]))
         else:
