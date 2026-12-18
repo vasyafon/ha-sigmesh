@@ -214,7 +214,7 @@ class MeshNetwork:
         self.iv = d.get("iv_index", 0)
         self.src = PROVISIONER_ADDR
         self.status_callbacks: list[StatusCallback] = []
-        self._waiters: list[tuple[int, int | None, asyncio.Future]] = []
+        self._waiters: list[tuple[int, int | None, asyncio.Future, Callable[[bytes], bool] | None]] = []
         self._acks: dict[int, int] = {}
         self._segs: dict[tuple[int, int], dict] = {}
         self._proxy_status: asyncio.Future | None = None
@@ -328,8 +328,8 @@ class MeshNetwork:
         else:
             op, par = int.from_bytes(acc[:3], "big"), acc[3:]
         for w in list(self._waiters):
-            wop, wsrc, fut = w
-            if wop == op and (wsrc is None or wsrc == n["src"]) and not fut.done():
+            wop, wsrc, fut, accept = w
+            if wop == op and (wsrc is None or wsrc == n["src"]) and not fut.done() and (accept is None or accept(par)):
                 fut.set_result(par)
                 self._waiters.remove(w)
                 break
@@ -383,12 +383,15 @@ class MeshNetwork:
             raise TimeoutError("segmented message not acknowledged")
 
     async def request(self, dst: int, acc: bytes, reply_op: int, devkey: bytes | None = None,
-                      timeout: float = 5, retries: int = 1, reply_src: int | None = None) -> bytes:
+                      timeout: float = 5, retries: int = 1, reply_src: int | None = None,
+                      accept: Callable[[bytes], bool] | None = None) -> bytes:
+        """Send and wait for reply_op from dst. `accept` filters replies, so a late
+        status published for an earlier change is not taken as the answer."""
         loop = asyncio.get_running_loop()
         last: Exception | None = None
         for _ in range(retries + 1):
             fut = loop.create_future()
-            w = (reply_op, reply_src if reply_src is not None else dst, fut)
+            w = (reply_op, reply_src if reply_src is not None else dst, fut, accept)
             self._waiters.append(w)
             try:
                 await self.send_access(dst, acc, devkey)
@@ -401,7 +404,7 @@ class MeshNetwork:
         raise TimeoutError(f"no reply {reply_op:#x} from {dst:#06x}") from last
 
     def fail_pending(self) -> None:
-        for _, _, fut in self._waiters:
+        for _, _, fut, _ in self._waiters:
             if not fut.done():
                 fut.set_exception(ConnectionError("proxy disconnected"))
         self._waiters.clear()

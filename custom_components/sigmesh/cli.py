@@ -2,7 +2,10 @@
 
 Runs inside the Home Assistant container (it has aioesphomeapi and cryptography):
 
-  podman exec homeassistant python /config/custom_components/sigmesh/cli.py <command> [args]
+  podman exec -e HA_TOKEN="$(cat token)" homeassistant python /config/custom_components/sigmesh/cli.py <command> [args]
+
+HA_TOKEN (a long-lived HA token) lets the tool reload the proxy's ESPHome entry when it is done:
+the proxy feeds advertisements to one API client only, so HA stops scanning while/after we use it.
 
 Commands:
   selftest                   check crypto against Mesh spec sample data
@@ -71,6 +74,7 @@ async def esp_client(which: str | None):
             await c.disconnect()
             continue
         c._flags = flags
+        c._entry_id = e["entry_id"]
         # The proxy answers connection requests only for the client that is
         # subscribed to advertisements, so keep one subscription for the session.
         c._adv_listeners = []
@@ -455,6 +459,24 @@ async def main() -> None:
             ap.print_help()
     finally:
         await c.disconnect()
+        await restore_ha_scanner(c)
+
+
+async def restore_ha_scanner(c) -> None:
+    """The proxy feeds advertisements to one API client only. After we used it,
+    HA's scanner gets nothing until its ESPHome entry is reloaded."""
+    token = os.environ.get("HA_TOKEN")
+    entry = getattr(c, "_entry_id", None)
+    if not entry:
+        return
+    if not token:
+        print(f"NOTE: reload the ESPHome entry {entry} in HA (or pass -e HA_TOKEN=...) so HA scans again")
+        return
+    import aiohttp
+    async with aiohttp.ClientSession() as s:
+        async with s.post(f"http://localhost:8123/api/config/config_entries/entry/{entry}/reload",
+                          headers={"Authorization": f"Bearer {token}"}) as r:
+            print("reloaded ESPHome entry in HA:", r.status)
 
 
 if __name__ == "__main__":

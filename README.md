@@ -19,10 +19,10 @@ proxy with active connections enabled. It creates the state file with your netwo
 first use (`/config/sigmesh/state.json`, mode 600; back it up, never publish it).
 
 ```sh
-podman exec homeassistant python /config/custom_components/sigmesh/cli.py scan
+podman exec -e HA_TOKEN="$(cat ha_token)" homeassistant python /config/custom_components/sigmesh/cli.py scan
 # reset a light (power off/on 3-5 times quickly), then within a few minutes:
-podman exec homeassistant python /config/custom_components/sigmesh/cli.py provision DC:23:4F:DD:21:E4 Corridor9
-podman exec homeassistant python /config/custom_components/sigmesh/cli.py configure DC:23:4F:DD:21:E4
+podman exec -e HA_TOKEN="$(cat ha_token)" homeassistant python /config/custom_components/sigmesh/cli.py provision DC:23:4F:DD:21:E4 Corridor9
+podman exec -e HA_TOKEN="$(cat ha_token)" homeassistant python /config/custom_components/sigmesh/cli.py configure DC:23:4F:DD:21:E4
 ```
 
 Then add the integration (Settings → Devices & services → Add → SIG Mesh Lights) with the state
@@ -37,6 +37,9 @@ with on/off, brightness and colour temperature.
 - State is read when the connection comes up and every 5 minutes, and from command replies.
 
 ## Limits
+
+- While the CLI uses an ESPHome proxy, that proxy stops feeding advertisements to HA. With HA_TOKEN set the
+  CLI reloads the proxy's ESPHome entry at the end; otherwise reload it yourself.
 
 - Only lights in range of a Bluetooth proxy, or relayed by a light of the same mesh, are reachable.
 - A light holds one GATT connection; the CLI's `configure/get/onoff` can fail on the node the

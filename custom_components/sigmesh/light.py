@@ -35,6 +35,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         proxy.add_refresher(e.async_refresh)
 
 
+def _target(p: bytes, size: int, offset_target: int) -> int:
+    """Target value of a status message if it carries one, else the present value."""
+    fmt = "<B" if size == 1 else "<H"
+    if len(p) > offset_target + size:
+        return struct.unpack(fmt, p[offset_target:offset_target + size])[0]
+    return struct.unpack(fmt, p[:size])[0]
+
+
+def _near(a: int, b: int, tol: int) -> bool:
+    return abs(a - b) <= tol
+
+
 def _transition(kwargs: dict) -> bytes:
     """Generic Default Transition Time encoding (optional trailing params)."""
     t = kwargs.get(ATTR_TRANSITION)
@@ -182,9 +194,10 @@ class MeshLight(LightEntity):
         self._tid = (self._tid + 1) & 0xFF
         return self._tid
 
-    async def _cmd(self, op: int, params: bytes, reply: int) -> None:
+    async def _cmd(self, op: int, params: bytes, reply: int, accept=None) -> None:
         try:
-            await self.proxy.net.request(self.addr, mc.encode_opcode(op) + params, reply, timeout=4, retries=2)
+            await self.proxy.net.request(self.addr, mc.encode_opcode(op) + params, reply, timeout=3, retries=3,
+                                         accept=accept)
         except (TimeoutError, ConnectionError) as err:
             raise HomeAssistantError(f"{self.name or self.key}: no answer from the mesh ({err})") from err
 
@@ -196,13 +209,15 @@ class MeshLight(LightEntity):
         if ATTR_BRIGHTNESS in kwargs and (self._lightness_model or self._ctl):
             lightness = max(1, round(kwargs[ATTR_BRIGHTNESS] * 65535 / 255))
             await self._cmd(mc.OP_LIGHTNESS_SET, struct.pack("<HB", lightness, self._next_tid()) + tr,
-                            mc.OP_LIGHTNESS_STATUS)
+                            mc.OP_LIGHTNESS_STATUS, lambda p: _near(_target(p, 2, 2), lightness, 700))
         elif not self.is_on or kelvin is None:
-            await self._cmd(mc.OP_ONOFF_SET, bytes([1, self._next_tid()]) + tr, mc.OP_ONOFF_STATUS)
+            await self._cmd(mc.OP_ONOFF_SET, bytes([1, self._next_tid()]) + tr, mc.OP_ONOFF_STATUS,
+                            lambda p: _target(p, 1, 1) == 1)
         if self._ctl and kelvin is not None:
             kelvin = max(self._attr_min_color_temp_kelvin, min(self._attr_max_color_temp_kelvin, int(kelvin)))
             await self._cmd(mc.OP_CTL_TEMP_SET, struct.pack("<HhB", kelvin, 0, self._next_tid()) + tr,
-                            mc.OP_CTL_TEMP_STATUS)
+                            mc.OP_CTL_TEMP_STATUS, lambda p: _near(_target(p, 2, 4), kelvin, 100))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._cmd(mc.OP_ONOFF_SET, bytes([0, self._next_tid()]) + _transition(kwargs), mc.OP_ONOFF_STATUS)
+        await self._cmd(mc.OP_ONOFF_SET, bytes([0, self._next_tid()]) + _transition(kwargs), mc.OP_ONOFF_STATUS,
+                        lambda p: _target(p, 1, 1) == 0)
