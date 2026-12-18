@@ -235,21 +235,25 @@ class MeshLight(LightEntity):
             raise HomeAssistantError(f"{self.name or self.key}: no answer from the mesh ({err})") from err
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        # Tuya SIG Mesh lights ignore Light CTL Set (they answer with a vendor
-        # message), so brightness and temperature go as separate messages.
+        # Tuya SIG Mesh lights deviate from the spec in two ways:
+        #  - Light CTL Set is ignored (vendor reply), so temperature goes separately;
+        #  - Light Lightness Set does not switch an off light on, so "on" is an
+        #    explicit Generic OnOff Set, sent after lightness/temperature so the
+        #    light comes up directly at the new values.
         tr = _transition(kwargs)
         kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
         if ATTR_BRIGHTNESS in kwargs and (self._lightness_model or self._ctl):
             lightness = max(1, round(kwargs[ATTR_BRIGHTNESS] * 65535 / 255))
+            tol = max(700, lightness // 20)  # lights clamp to their minimum (about 720)
             await self._cmd(mc.OP_LIGHTNESS_SET, struct.pack("<HB", lightness, self._next_tid()) + tr,
-                            mc.OP_LIGHTNESS_STATUS, lambda p: _near(_target(p, 2, 2), lightness, 700))
-        elif not self.is_on or kelvin is None:
-            await self._cmd(mc.OP_ONOFF_SET, bytes([1, self._next_tid()]) + tr, mc.OP_ONOFF_STATUS,
-                            lambda p: _target(p, 1, 1) == 1)
+                            mc.OP_LIGHTNESS_STATUS, lambda p: _near(_target(p, 2, 2), lightness, tol))
         if self._ctl and kelvin is not None:
             value = self._kelvin_to_mesh(kelvin)
             await self._cmd(mc.OP_CTL_TEMP_SET, struct.pack("<HhB", value, 0, self._next_tid()) + tr,
                             mc.OP_CTL_TEMP_STATUS, lambda p: _near(_target(p, 2, 4), value, 100))
+        if not self.is_on or (ATTR_BRIGHTNESS not in kwargs and kelvin is None):
+            await self._cmd(mc.OP_ONOFF_SET, bytes([1, self._next_tid()]) + tr, mc.OP_ONOFF_STATUS,
+                            lambda p: _target(p, 1, 1) == 1)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._cmd(mc.OP_ONOFF_SET, bytes([0, self._next_tid()]) + _transition(kwargs), mc.OP_ONOFF_STATUS,
