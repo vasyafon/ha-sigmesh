@@ -34,6 +34,7 @@ DEFAULT_MIN_K, DEFAULT_MAX_K = 2700, 6500
 # differ, 800 vs 2700 barely). Per node override: "temp_scale": [lo, hi].
 DEFAULT_SCALE = (800, 20000)
 RETRY_AFTER_FAILED_REFRESH = 30  # seconds
+TUYA_VENDOR_OP = 0xCDD007  # Tuya vendor message sent by the lights after a change
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
@@ -117,6 +118,7 @@ class MeshLight(LightEntity):
         self._ok = False
         self._tid = 0
         self._retry_unsub = None
+        self._ping_unsub = None
 
     # ------------------------------------------------------------ HA hooks
     async def async_added_to_hass(self) -> None:
@@ -124,6 +126,7 @@ class MeshLight(LightEntity):
         self.proxy.net.status_callbacks.append(self._on_status)
         self.async_on_remove(lambda: self.proxy.net.status_callbacks.remove(self._on_status))
         self.async_on_remove(self._cancel_retry)
+        self.async_on_remove(lambda: self._ping_unsub and self._ping_unsub())
 
     @callback
     def _cancel_retry(self) -> None:
@@ -184,8 +187,58 @@ class MeshLight(LightEntity):
         return round(kmin + f * (kmax - kmin))
 
     @callback
+    def apply_optimistic(self, on: bool, kwargs: dict) -> None:
+        """Show the state a group command asked for until the check confirms it."""
+        self._attr_is_on = on
+        if on and ATTR_BRIGHTNESS in kwargs:
+            self._attr_brightness = kwargs[ATTR_BRIGHTNESS]
+            self._lightness = max(1, round(kwargs[ATTR_BRIGHTNESS] * 65535 / 255))
+        if on and ATTR_COLOR_TEMP_KELVIN in kwargs:
+            self._attr_color_temp_kelvin = round(kwargs[ATTR_COLOR_TEMP_KELVIN])
+        self.async_write_ha_state()
+
+    async def async_check(self, on: bool, kwargs: dict) -> None:
+        """Read the real state; resend the command directly if the light missed it."""
+        net = self.proxy.net
+        try:
+            p = await net.request(self.addr, mc.encode_opcode(mc.OP_ONOFF_GET), mc.OP_ONOFF_STATUS, timeout=2)
+            ok = bool(_target(p, 1, 1)) == on
+            if ok and on and self._ctl and (ATTR_BRIGHTNESS in kwargs or ATTR_COLOR_TEMP_KELVIN in kwargs):
+                p = await net.request(self.addr, mc.encode_opcode(mc.OP_CTL_GET), mc.OP_CTL_STATUS, timeout=2)
+                lp, tp = struct.unpack("<HH", p[4:8] if len(p) >= 9 else p[:4])
+                if ATTR_BRIGHTNESS in kwargs:
+                    ok &= _near(lp, max(1, round(kwargs[ATTR_BRIGHTNESS] * 65535 / 255)), 1500)
+                if ATTR_COLOR_TEMP_KELVIN in kwargs:
+                    ok &= _near(tp, self._kelvin_to_mesh(kwargs[ATTR_COLOR_TEMP_KELVIN]), 200)
+        except (TimeoutError, ConnectionError):
+            ok = False
+        if ok:
+            return
+        _LOGGER.debug("%s missed group command, sending directly", self.entity_id)
+        try:
+            await (self.async_turn_on(**kwargs) if on else self.async_turn_off(**kwargs))
+        except HomeAssistantError as err:
+            _LOGGER.warning("%s: %s", self.entity_id, err)
+
+    @callback
+    def _vendor_ping(self) -> None:
+        """Tuya lights send a vendor message (instead of a status) after changes."""
+        if self._ping_unsub or not self.hass:
+            return
+
+        @callback
+        def _fire(_now) -> None:
+            self._ping_unsub = None
+            self.hass.async_create_task(self.async_refresh())
+
+        self._ping_unsub = async_call_later(self.hass, 1.0, _fire)
+
+    @callback
     def _on_status(self, src: int, op: int, p: bytes) -> None:
         if src != self.addr:
+            return
+        if op == TUYA_VENDOR_OP:
+            self._vendor_ping()
             return
         try:
             if op == mc.OP_ONOFF_STATUS:
@@ -269,14 +322,14 @@ class MeshLight(LightEntity):
 class MeshGroupLight(LightEntity):
     """A mesh group address: one broadcast message switches all members at once.
 
-    Group messages are unacknowledged, so each is sent a few times; about two
-    seconds later every member that does not show the wanted state gets the
-    command again as an acknowledged unicast message.
+    Group messages are unacknowledged, so each is sent a few times. Members show
+    the new state at once; 1.5 s later each member's real state is read and any
+    member that missed the command gets it again as a unicast message.
     """
 
     _attr_should_poll = False
     REPEATS = 3
-    VERIFY_AFTER = 2.0
+    VERIFY_AFTER = 1.5
 
     def __init__(self, proxy: MeshProxy, addr: int, name: str, members: list[MeshLight]) -> None:
         self.proxy = proxy
@@ -291,6 +344,7 @@ class MeshGroupLight(LightEntity):
         self._attr_max_color_temp_kelvin = ref.max_color_temp_kelvin
         self._tid = 0
         self._verify_unsub = None
+        self._verify_task: asyncio.Task | None = None
 
     async def async_added_to_hass(self) -> None:
         ids = [m.entity_id for m in self.members if m.entity_id]
@@ -346,31 +400,25 @@ class MeshGroupLight(LightEntity):
         if self._verify_unsub:
             self._verify_unsub()
             self._verify_unsub = None
+        if self._verify_task and not self._verify_task.done():
+            self._verify_task.cancel()
+        self._verify_task = None
 
-    def _schedule_verify(self, kwargs: dict, on: bool) -> None:
+    def _after_command(self, kwargs: dict, on: bool) -> None:
         self._cancel_verify()
+        for m in self.members:
+            if m.available:
+                m.apply_optimistic(on, kwargs)
 
         async def _verify() -> None:
             for m in self.members:
-                if not m.available:
-                    continue
-                ok = m.is_on == on
-                if on and ok and ATTR_BRIGHTNESS in kwargs and m.brightness is not None:
-                    ok = abs(m.brightness - kwargs[ATTR_BRIGHTNESS]) <= 3
-                if on and ok and ATTR_COLOR_TEMP_KELVIN in kwargs and m.color_temp_kelvin is not None:
-                    ok = abs(m.color_temp_kelvin - kwargs[ATTR_COLOR_TEMP_KELVIN]) <= 50
-                if ok:
-                    continue
-                _LOGGER.debug("%s missed group command, sending directly", m.entity_id)
-                try:
-                    await (m.async_turn_on(**kwargs) if on else m.async_turn_off(**kwargs))
-                except HomeAssistantError as err:
-                    _LOGGER.warning("%s: %s", m.entity_id, err)
+                if m.available:
+                    await m.async_check(on, kwargs)
 
         @callback
         def _fire(_now) -> None:
             self._verify_unsub = None
-            self.hass.async_create_task(_verify())
+            self._verify_task = self.hass.async_create_task(_verify())
 
         self._verify_unsub = async_call_later(self.hass, self.VERIFY_AFTER, _fire)
 
@@ -383,8 +431,8 @@ class MeshGroupLight(LightEntity):
             value = self.members[0]._kelvin_to_mesh(kwargs[ATTR_COLOR_TEMP_KELVIN])
             await self._broadcast(mc.OP_CTL_TEMP_SET_UNACK, struct.pack("<HhB", value, 0, self._next_tid()) + tr)
         await self._broadcast(mc.OP_ONOFF_SET_UNACK, bytes([1, self._next_tid()]) + tr)
-        self._schedule_verify(kwargs, True)
+        self._after_command(kwargs, True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._broadcast(mc.OP_ONOFF_SET_UNACK, bytes([0, self._next_tid()]) + _transition(kwargs))
-        self._schedule_verify({k: v for k, v in kwargs.items() if k == ATTR_TRANSITION}, False)
+        self._after_command({k: v for k, v in kwargs.items() if k == ATTR_TRANSITION}, False)
