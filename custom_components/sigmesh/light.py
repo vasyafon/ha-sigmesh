@@ -1,6 +1,7 @@
 """Light entities for SIG Mesh nodes (Generic OnOff / Light Lightness / Light CTL)."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import struct
 from typing import Any
@@ -17,7 +18,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 
 from . import meshcore as mc
 from .const import DOMAIN
@@ -37,9 +38,14 @@ RETRY_AFTER_FAILED_REFRESH = 30  # seconds
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     proxy: MeshProxy = entry.runtime_data
-    entities = [MeshLight(proxy, key, node) for key, node in proxy.store.nodes.items() if node.get("bound")]
-    async_add_entities(entities)
-    for e in entities:
+    lights = [MeshLight(proxy, key, node) for key, node in proxy.store.nodes.items() if node.get("bound")]
+    groups = []
+    for gaddr, g in proxy.store.data.get("groups", {}).items():
+        members = [li for li in lights if gaddr in proxy.store.nodes[li.key].get("groups", [])]
+        if members:
+            groups.append(MeshGroupLight(proxy, int(gaddr, 16), g.get("name", f"Mesh group {gaddr}"), members))
+    async_add_entities([*lights, *groups])
+    for e in lights:
         proxy.add_refresher(e.async_refresh)
 
 
@@ -258,3 +264,127 @@ class MeshLight(LightEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._cmd(mc.OP_ONOFF_SET, bytes([0, self._next_tid()]) + _transition(kwargs), mc.OP_ONOFF_STATUS,
                         lambda p: _target(p, 1, 1) == 0)
+
+
+class MeshGroupLight(LightEntity):
+    """A mesh group address: one broadcast message switches all members at once.
+
+    Group messages are unacknowledged, so each is sent a few times; about two
+    seconds later every member that does not show the wanted state gets the
+    command again as an acknowledged unicast message.
+    """
+
+    _attr_should_poll = False
+    REPEATS = 3
+    VERIFY_AFTER = 2.0
+
+    def __init__(self, proxy: MeshProxy, addr: int, name: str, members: list[MeshLight]) -> None:
+        self.proxy = proxy
+        self.addr = addr
+        self.members = members
+        self._attr_name = name
+        self._attr_unique_id = f"sigmesh_group_{addr:04x}"
+        ref = members[0]
+        self._attr_supported_color_modes = ref.supported_color_modes
+        self._attr_color_mode = ref.color_mode
+        self._attr_min_color_temp_kelvin = ref.min_color_temp_kelvin
+        self._attr_max_color_temp_kelvin = ref.max_color_temp_kelvin
+        self._tid = 0
+        self._verify_unsub = None
+
+    async def async_added_to_hass(self) -> None:
+        ids = [m.entity_id for m in self.members if m.entity_id]
+        self.async_on_remove(async_track_state_change_event(self.hass, ids, self._member_changed))
+        self.async_on_remove(self.proxy.add_connection_listener(self.async_write_ha_state))
+        self.async_on_remove(self._cancel_verify)
+
+    @callback
+    def _member_changed(self, _event) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        return self.proxy.connected and any(m.available for m in self.members)
+
+    def _on_members(self) -> list[MeshLight]:
+        return [m for m in self.members if m.available and m.is_on]
+
+    @property
+    def is_on(self) -> bool | None:
+        return bool(self._on_members())
+
+    @property
+    def brightness(self) -> int | None:
+        on = self._on_members()
+        return max((m.brightness or 0) for m in on) if on else None
+
+    @property
+    def color_temp_kelvin(self) -> int | None:
+        on = [m.color_temp_kelvin for m in self._on_members() if m.color_temp_kelvin]
+        return round(sum(on) / len(on)) if on else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {"entity_id": [m.entity_id for m in self.members], "mesh_group": f"{self.addr:#06x}"}
+
+    def _next_tid(self) -> int:
+        self._tid = (self._tid + 1) & 0xFF
+        return self._tid
+
+    async def _broadcast(self, op: int, params: bytes) -> None:
+        acc = mc.encode_opcode(op) + params
+        try:
+            for i in range(self.REPEATS):
+                await self.proxy.net.send_access(self.addr, acc)
+                if i < self.REPEATS - 1:
+                    await asyncio.sleep(0.05)
+        except (TimeoutError, ConnectionError) as err:
+            raise HomeAssistantError(f"{self.name}: mesh not reachable ({err})") from err
+
+    @callback
+    def _cancel_verify(self) -> None:
+        if self._verify_unsub:
+            self._verify_unsub()
+            self._verify_unsub = None
+
+    def _schedule_verify(self, kwargs: dict, on: bool) -> None:
+        self._cancel_verify()
+
+        async def _verify() -> None:
+            for m in self.members:
+                if not m.available:
+                    continue
+                ok = m.is_on == on
+                if on and ok and ATTR_BRIGHTNESS in kwargs and m.brightness is not None:
+                    ok = abs(m.brightness - kwargs[ATTR_BRIGHTNESS]) <= 3
+                if on and ok and ATTR_COLOR_TEMP_KELVIN in kwargs and m.color_temp_kelvin is not None:
+                    ok = abs(m.color_temp_kelvin - kwargs[ATTR_COLOR_TEMP_KELVIN]) <= 50
+                if ok:
+                    continue
+                _LOGGER.debug("%s missed group command, sending directly", m.entity_id)
+                try:
+                    await (m.async_turn_on(**kwargs) if on else m.async_turn_off(**kwargs))
+                except HomeAssistantError as err:
+                    _LOGGER.warning("%s: %s", m.entity_id, err)
+
+        @callback
+        def _fire(_now) -> None:
+            self._verify_unsub = None
+            self.hass.async_create_task(_verify())
+
+        self._verify_unsub = async_call_later(self.hass, self.VERIFY_AFTER, _fire)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        tr = _transition(kwargs)
+        if ATTR_BRIGHTNESS in kwargs:
+            lightness = max(1, round(kwargs[ATTR_BRIGHTNESS] * 65535 / 255))
+            await self._broadcast(mc.OP_LIGHTNESS_SET_UNACK, struct.pack("<HB", lightness, self._next_tid()) + tr)
+        if ATTR_COLOR_TEMP_KELVIN in kwargs and ColorMode.COLOR_TEMP in self.supported_color_modes:
+            value = self.members[0]._kelvin_to_mesh(kwargs[ATTR_COLOR_TEMP_KELVIN])
+            await self._broadcast(mc.OP_CTL_TEMP_SET_UNACK, struct.pack("<HhB", value, 0, self._next_tid()) + tr)
+        await self._broadcast(mc.OP_ONOFF_SET_UNACK, bytes([1, self._next_tid()]) + tr)
+        self._schedule_verify(kwargs, True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._broadcast(mc.OP_ONOFF_SET_UNACK, bytes([0, self._next_tid()]) + _transition(kwargs))
+        self._schedule_verify({k: v for k, v in kwargs.items() if k == ATTR_TRANSITION}, False)

@@ -29,6 +29,16 @@ Then add the integration (Settings → Devices & services → Add → SIG Mesh L
 file path, or reload it if it already exists. Each configured light becomes a light entity
 with on/off, brightness and colour temperature.
 
+## Groups
+
+```sh
+podman exec -e HA_TOKEN=... homeassistant python /config/custom_components/sigmesh/cli.py group C001 CorridorLights all
+```
+
+subscribes the lights to a mesh group address. After a reload HA has a group light that switches all
+members with one broadcast message (sent 3 times), then checks each member after 2 s and resends
+directly to any that missed it.
+
 ## How it works
 
 - The integration keeps one GATT connection to the mesh Proxy service (0x1828) of the

@@ -14,6 +14,7 @@ Commands:
   configure <MAC>            read composition data, add the AppKey, bind light models, set publication
   adopt [secs] [MAC...]      provision + configure every unprovisioned node heard (names from names.json
                              next to the state file: {"DC:23:..": "Corridor1"})
+  group <addr> <name> <MAC...|all>  subscribe nodes to a group address (C000-FEFF); HA gets a group light
   raw <MAC> <dst:hex>...     send raw access messages (prefix dev: for device key), print replies
   get <MAC>                  read OnOff / Lightness / CTL state
   onoff <MAC> <0|1>          Generic OnOff Set
@@ -399,6 +400,40 @@ async def adopt(c, store, secs: float, names: dict, only: list[str]) -> None:
     print(f"adopted {len(done)} of {len(todo)}. Reload the SIG Mesh integration entry.")
 
 
+async def group(c, store, gaddr: str, name: str, macs: list[str]) -> None:
+    """Subscribe the light models of the given nodes (or 'all') to a group address."""
+    g = int(gaddr, 16)
+    if not 0xC000 <= g <= 0xFEFF:
+        sys.exit("group address must be 0xC000..0xFEFF")
+    keys = list(store.nodes) if macs == ["all"] else [mac_key(m) for m in macs]
+    net, link, _ = await connect_node(c, store, keys[0])
+    try:
+        for key in keys:
+            node = store.nodes[key]
+            dk, ua = bytes.fromhex(node["devkey"]), node["unicast"]
+            ok = True
+            for addr, mod in node.get("bound", []):
+                if mod not in mc.GROUP_MODELS:
+                    continue
+                try:
+                    p = await net.request(ua, mc.encode_opcode(mc.OP_SUBSCRIPTION_ADD) + struct.pack("<HHH", addr, g, mod),
+                                          mc.OP_SUBSCRIPTION_STATUS, devkey=dk, retries=2)
+                    ok &= p[0] == 0
+                    print(f"  {node.get('name', key)}: subscribe {mod:#06x} to {g:#06x}: status {p[0]}")
+                except TimeoutError:
+                    ok = False
+                    print(f"  {node.get('name', key)}: subscribe {mod:#06x}: no answer")
+            if ok:
+                groups = sorted(set(node.get("groups", [])) | {f"{g:04x}"})
+                store.update_node(key, groups=groups)
+        store.load()
+        store.data.setdefault("groups", {})[f"{g:04x}"] = {"name": name}
+        store.save()
+        print("saved. Reload the SIG Mesh integration entry to get the group light.")
+    finally:
+        await link.close()
+
+
 async def raw(c, store, mac, msgs):
     """Send access messages (dst:hexpayload, 'dev:' prefix = device key) and print every reply for 3 s each."""
     net, link, node = await connect_node(c, store, mac)
@@ -451,6 +486,8 @@ async def main() -> None:
         elif a.cmd == "adopt":
             names = load_names(os.path.join(os.path.dirname(a.state), "names.json"))
             await adopt(c, store, float(a.args[0]) if a.args else 40, names, [mac_key(m) for m in a.args[1:]])
+        elif a.cmd == "group":
+            await group(c, store, a.args[0], a.args[1], a.args[2:])
         elif a.cmd == "raw":
             await raw(c, store, a.args[0], a.args[1:])
         elif a.cmd == "onoff":
