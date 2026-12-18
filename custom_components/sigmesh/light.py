@@ -17,6 +17,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 
 from . import meshcore as mc
 from .const import DOMAIN
@@ -25,6 +26,7 @@ from .proxy import MeshProxy, key_to_mac
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_MIN_K, DEFAULT_MAX_K = 2700, 6500
+RETRY_AFTER_FAILED_REFRESH = 30  # seconds
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
@@ -103,12 +105,36 @@ class MeshLight(LightEntity):
         self._lightness = 0xFFFF
         self._ok = False
         self._tid = 0
+        self._retry_unsub = None
 
     # ------------------------------------------------------------ HA hooks
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(self.proxy.add_connection_listener(self._on_conn))
         self.proxy.net.status_callbacks.append(self._on_status)
         self.async_on_remove(lambda: self.proxy.net.status_callbacks.remove(self._on_status))
+        self.async_on_remove(self._cancel_retry)
+
+    @callback
+    def _cancel_retry(self) -> None:
+        if self._retry_unsub:
+            self._retry_unsub()
+            self._retry_unsub = None
+
+    @callback
+    def _schedule_retry(self) -> None:
+        """A missed refresh is retried soon, not only at the next 5-minute poll."""
+        if self._retry_unsub or not self.hass:
+            return
+
+        @callback
+        def _fire(_now) -> None:
+            self._retry_unsub = None
+            if self.proxy.connected:
+                self.hass.async_create_task(self.async_refresh())
+            else:
+                self._schedule_retry()
+
+        self._retry_unsub = async_call_later(self.hass, RETRY_AFTER_FAILED_REFRESH, _fire)
 
     @property
     def available(self) -> bool:
@@ -188,6 +214,9 @@ class MeshLight(LightEntity):
             _LOGGER.debug("%s: refresh failed: %s", self.key, err)
             self._ok = False
             self.async_write_ha_state()
+            self._schedule_retry()
+        else:
+            self._cancel_retry()
 
     # ------------------------------------------------------------ commands
     def _next_tid(self) -> int:

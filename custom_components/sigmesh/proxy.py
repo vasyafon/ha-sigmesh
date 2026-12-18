@@ -112,7 +112,7 @@ class MeshProxy:
             self.net.fail_pending()
             self._notify_conn()
             await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 120)
+            backoff = min(backoff * 2, 30)
 
     async def _connect(self, key: str, device) -> None:
         self._disconnected.clear()
