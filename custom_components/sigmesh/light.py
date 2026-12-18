@@ -25,7 +25,13 @@ from .proxy import MeshProxy, key_to_mac
 
 _LOGGER = logging.getLogger(__name__)
 
+# Kelvin range shown in HA (the light's assumed physical range) ...
 DEFAULT_MIN_K, DEFAULT_MAX_K = 2700, 6500
+# ... and the mesh CTL temperature scale the light spreads that range over.
+# Tuya SIG Mesh lights use the whole standard range 800-20000 linearly
+# (calibrated by eye 2026-12-18: 6500 vs 20000 and 10400 vs 20000 clearly
+# differ, 800 vs 2700 barely). Per node override: "temp_scale": [lo, hi].
+DEFAULT_SCALE = (800, 20000)
 RETRY_AFTER_FAILED_REFRESH = 30  # seconds
 
 
@@ -87,10 +93,9 @@ class MeshLight(LightEntity):
         else:
             self._attr_supported_color_modes = {ColorMode.ONOFF}
             self._attr_color_mode = ColorMode.ONOFF
-        rng = node.get("temp_range")
-        self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin = rng or (DEFAULT_MIN_K, DEFAULT_MAX_K)
-        self._range_known = bool(rng)
-        self._range_tried = False
+        self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin = node.get(
+            "kelvin_range", (DEFAULT_MIN_K, DEFAULT_MAX_K))
+        self._scale = tuple(node.get("temp_scale", node.get("temp_range", DEFAULT_SCALE)))
         self._attr_unique_id = f"sigmesh_{key.lower()}"
         comp = node.get("composition", {})
         self._attr_device_info = DeviceInfo(
@@ -160,6 +165,18 @@ class MeshLight(LightEntity):
         if lightness:
             self._attr_brightness = max(1, round(lightness * 255 / 65535))
 
+    def _kelvin_to_mesh(self, kelvin: float) -> int:
+        kmin, kmax = self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin
+        lo, hi = self._scale
+        f = (min(max(kelvin, kmin), kmax) - kmin) / (kmax - kmin)
+        return round(lo + f * (hi - lo))
+
+    def _mesh_to_kelvin(self, value: int) -> int:
+        kmin, kmax = self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin
+        lo, hi = self._scale
+        f = (min(max(value, lo), hi) - lo) / (hi - lo)
+        return round(kmin + f * (kmax - kmin))
+
     @callback
     def _on_status(self, src: int, op: int, p: bytes) -> None:
         if src != self.addr:
@@ -175,12 +192,12 @@ class MeshLight(LightEntity):
                 if len(p) >= 9:
                     lp, tp = struct.unpack("<HH", p[4:8])
                 self._set_lightness(lp)
-                self._attr_color_temp_kelvin = tp
+                self._attr_color_temp_kelvin = self._mesh_to_kelvin(tp)
             elif op == mc.OP_CTL_TEMP_STATUS:
                 tp, = struct.unpack("<H", p[:2])
                 if len(p) >= 9:
                     tp, = struct.unpack("<H", p[4:6])
-                self._attr_color_temp_kelvin = tp
+                self._attr_color_temp_kelvin = self._mesh_to_kelvin(tp)
             else:
                 return
         except struct.error:
@@ -191,19 +208,6 @@ class MeshLight(LightEntity):
 
     async def async_refresh(self) -> None:
         net = self.proxy.net
-        if self._ctl and not self._range_known and not self._range_tried:
-            self._range_tried = True
-            try:
-                p = await net.request(self.addr, mc.encode_opcode(mc.OP_CTL_TEMP_RANGE_GET),
-                                      mc.OP_CTL_TEMP_RANGE_STATUS, retries=0)
-                lo, hi = struct.unpack("<HH", p[1:5])
-                if p[0] == 0 and 800 <= lo < hi <= 20000:
-                    self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin = lo, hi
-                    self._range_known = True
-                    await self.hass.async_add_executor_job(
-                        lambda: self.proxy.store.update_node(self.key, temp_range=[lo, hi]))
-            except (TimeoutError, ConnectionError, struct.error):
-                pass
         try:
             await net.request(self.addr, mc.encode_opcode(mc.OP_ONOFF_GET), mc.OP_ONOFF_STATUS)
             if self._ctl:
@@ -243,9 +247,9 @@ class MeshLight(LightEntity):
             await self._cmd(mc.OP_ONOFF_SET, bytes([1, self._next_tid()]) + tr, mc.OP_ONOFF_STATUS,
                             lambda p: _target(p, 1, 1) == 1)
         if self._ctl and kelvin is not None:
-            kelvin = max(self._attr_min_color_temp_kelvin, min(self._attr_max_color_temp_kelvin, int(kelvin)))
-            await self._cmd(mc.OP_CTL_TEMP_SET, struct.pack("<HhB", kelvin, 0, self._next_tid()) + tr,
-                            mc.OP_CTL_TEMP_STATUS, lambda p: _near(_target(p, 2, 4), kelvin, 100))
+            value = self._kelvin_to_mesh(kelvin)
+            await self._cmd(mc.OP_CTL_TEMP_SET, struct.pack("<HhB", value, 0, self._next_tid()) + tr,
+                            mc.OP_CTL_TEMP_STATUS, lambda p: _near(_target(p, 2, 4), value, 100))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._cmd(mc.OP_ONOFF_SET, bytes([0, self._next_tid()]) + _transition(kwargs), mc.OP_ONOFF_STATUS,
