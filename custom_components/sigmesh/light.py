@@ -114,8 +114,11 @@ class MeshLight(LightEntity):
 
     # ------------------------------------------------------------ status
     def _set_lightness(self, lightness: int) -> None:
+        # On/off comes from Generic OnOff only: Tuya lights keep reporting the
+        # last lightness while off (the spec says 0), so only 0 means off here.
         self._lightness = lightness or self._lightness
-        self._attr_is_on = lightness > 0
+        if lightness == 0:
+            self._attr_is_on = False
         if lightness:
             self._attr_brightness = max(1, round(lightness * 255 / 65535))
 
