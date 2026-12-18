@@ -66,7 +66,9 @@ def _transition(kwargs: dict) -> bytes:
     """Generic Default Transition Time encoding (optional trailing params)."""
     t = kwargs.get(ATTR_TRANSITION)
     if t is None:
-        return b""
+        # Explicit 0: without it Tuya lights use their own slow default fade, so
+        # at low brightness they visibly come on one after another.
+        return b"\x00\x00"
     t = max(0.0, float(t))
     if t <= 6.2:
         step = 0 << 6 | round(t * 10)
