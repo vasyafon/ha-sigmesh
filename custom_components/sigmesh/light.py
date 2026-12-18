@@ -280,6 +280,7 @@ class MeshLight(LightEntity):
             _LOGGER.debug("%s: refresh failed: %s", self.key, err)
             self._ok = False
             self.async_write_ha_state()
+            self.proxy.request_probe()
             self._schedule_retry()
         else:
             self._cancel_retry()
@@ -294,6 +295,7 @@ class MeshLight(LightEntity):
             await self.proxy.net.request(self.addr, mc.encode_opcode(op) + params, reply, timeout=3, retries=3,
                                          accept=accept)
         except (TimeoutError, ConnectionError) as err:
+            self.proxy.request_probe()
             raise HomeAssistantError(f"{self.name or self.key}: no answer from the mesh ({err})") from err
 
     async def async_turn_on(self, **kwargs: Any) -> None:

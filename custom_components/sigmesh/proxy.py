@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Callable
 
 from bleak.backends.characteristic import BleakGATTCharacteristic
@@ -19,6 +20,8 @@ _LOGGER = logging.getLogger(__name__)
 PROXY_SERVICE = uuid16(0x1828)
 DATA_IN = uuid16(0x2ADD)
 DATA_OUT = uuid16(0x2ADE)
+WATCH_PERIOD = 30  # s between link checks
+WATCH_IDLE = 120   # s without any received PDU before the link is probed
 
 
 def key_to_mac(key: str) -> str:
@@ -40,6 +43,8 @@ class MeshProxy:
         self._conn_listeners: list[Callable[[], None]] = []
         self._task: asyncio.Task | None = None
         self._refreshers: list[Callable[[], object]] = []
+        self._last_rx = 0.0
+        self._probe = asyncio.Event()
 
     @property
     def connected(self) -> bool:
@@ -51,6 +56,10 @@ class MeshProxy:
 
     def add_refresher(self, cb: Callable[[], object]) -> None:
         self._refreshers.append(cb)
+
+    def request_probe(self) -> None:
+        """A command or refresh got no answer: check the link now instead of waiting for the watchdog."""
+        self._probe.set()
 
     def _notify_conn(self) -> None:
         for cb in list(self._conn_listeners):
@@ -96,12 +105,15 @@ class MeshProxy:
                 consumer = asyncio.create_task(self._consume())
                 try:
                     if not await self.net.set_filter_accept_all():
-                        _LOGGER.warning("proxy filter status not received from %s", key)
+                        # The link is up on paper but nothing comes back (e.g. after the ESPHome
+                        # proxy was reloaded): drop it and connect again.
+                        raise RuntimeError(f"proxy filter status not received from {key}")
                     self._notify_conn()
-                    await self.refresh_all()
-                    await self._disconnected.wait()
+                    self.hass.async_create_task(self.refresh_all())
+                    await self._watch(key)
                 finally:
                     consumer.cancel()
+                    await self._drop()
                 _LOGGER.info("mesh proxy %s disconnected", key)
             except asyncio.CancelledError:
                 raise
@@ -113,6 +125,43 @@ class MeshProxy:
             self._notify_conn()
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 30)
+
+    async def _watch(self, key: str) -> None:
+        """Return when the link is gone or has gone silent.
+
+        Silent = nothing received for WATCH_IDLE s (or a command just failed) and the proxy
+        does not answer a filter set either.
+        """
+        self._probe.clear()
+        while not self._disconnected.is_set():
+            waits = [asyncio.ensure_future(self._disconnected.wait()), asyncio.ensure_future(self._probe.wait())]
+            try:
+                await asyncio.wait(waits, timeout=WATCH_PERIOD, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for w in waits:
+                    w.cancel()
+            if self._disconnected.is_set():
+                return
+            probe = self._probe.is_set()
+            self._probe.clear()
+            if not probe and time.monotonic() - self._last_rx < WATCH_IDLE:
+                continue
+            ok = False
+            try:
+                ok = await self.net.set_filter_accept_all()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("link probe failed: %s", err)
+            if not ok:
+                _LOGGER.warning("mesh proxy %s stopped answering, reconnecting", key)
+                return
+
+    async def _drop(self) -> None:
+        client, self.client = self.client, None
+        if client:
+            try:
+                await client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
 
     async def _connect(self, key: str, device) -> None:
         self._disconnected.clear()
@@ -138,6 +187,7 @@ class MeshProxy:
         _LOGGER.info("connected to mesh through %s (mtu %s)", key, client.mtu_size)
 
     def _on_notify(self, _char, data: bytearray) -> None:
+        self._last_rx = time.monotonic()
         r = self._sar.feed(bytes(data))
         if r:
             self._rxq.put_nowait(r)
