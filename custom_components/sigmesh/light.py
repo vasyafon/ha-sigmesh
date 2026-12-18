@@ -1,0 +1,205 @@
+"""Light entities for SIG Mesh nodes (Generic OnOff / Light Lightness / Light CTL)."""
+from __future__ import annotations
+
+import logging
+import struct
+from typing import Any
+
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    ATTR_COLOR_TEMP_KELVIN,
+    ATTR_TRANSITION,
+    ColorMode,
+    LightEntity,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from . import meshcore as mc
+from .const import DOMAIN
+from .proxy import MeshProxy, key_to_mac
+
+_LOGGER = logging.getLogger(__name__)
+
+DEFAULT_MIN_K, DEFAULT_MAX_K = 2700, 6500
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
+    proxy: MeshProxy = entry.runtime_data
+    entities = [MeshLight(proxy, key, node) for key, node in proxy.store.nodes.items() if node.get("bound")]
+    async_add_entities(entities)
+    for e in entities:
+        proxy.add_refresher(e.async_refresh)
+
+
+def _transition(kwargs: dict) -> bytes:
+    """Generic Default Transition Time encoding (optional trailing params)."""
+    t = kwargs.get(ATTR_TRANSITION)
+    if t is None:
+        return b""
+    t = max(0.0, float(t))
+    if t <= 6.2:
+        step = 0 << 6 | round(t * 10)
+    elif t <= 62:
+        step = 1 << 6 | round(t)
+    elif t <= 620:
+        step = 2 << 6 | round(t / 10)
+    else:
+        step = 3 << 6 | min(round(t / 600), 62)
+    return bytes([step, 0])
+
+
+class MeshLight(LightEntity):
+    _attr_has_entity_name = True
+    _attr_name = None
+    _attr_should_poll = False
+
+    def __init__(self, proxy: MeshProxy, key: str, node: dict) -> None:
+        self.proxy = proxy
+        self.key = key
+        self.addr = node["unicast"]
+        bound = {m for _a, m in node.get("bound", [])}
+        self._ctl = mc.MODEL_CTL_SRV in bound
+        self._lightness_model = mc.MODEL_LIGHTNESS_SRV in bound
+        if self._ctl:
+            self._attr_supported_color_modes = {ColorMode.COLOR_TEMP}
+            self._attr_color_mode = ColorMode.COLOR_TEMP
+        elif self._lightness_model:
+            self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
+            self._attr_color_mode = ColorMode.BRIGHTNESS
+        else:
+            self._attr_supported_color_modes = {ColorMode.ONOFF}
+            self._attr_color_mode = ColorMode.ONOFF
+        rng = node.get("temp_range")
+        self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin = rng or (DEFAULT_MIN_K, DEFAULT_MAX_K)
+        self._range_known = bool(rng)
+        self._range_tried = False
+        self._attr_unique_id = f"sigmesh_{key.lower()}"
+        comp = node.get("composition", {})
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, key)},
+            connections={(CONNECTION_BLUETOOTH, key_to_mac(key))},
+            name=node.get("name", key),
+            manufacturer="Tuya SIG Mesh" if comp.get("cid") == 0x07D0 else "SIG Mesh",
+            model=f"pid {comp.get('pid', 0):#06x}" if comp else None,
+            sw_version=f"{comp.get('vid', 0):#06x}" if comp else None,
+        )
+        self._attr_is_on = None
+        self._lightness = 0xFFFF
+        self._ok = False
+        self._tid = 0
+
+    # ------------------------------------------------------------ HA hooks
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(self.proxy.add_connection_listener(self._on_conn))
+        self.proxy.net.status_callbacks.append(self._on_status)
+        self.async_on_remove(lambda: self.proxy.net.status_callbacks.remove(self._on_status))
+
+    @property
+    def available(self) -> bool:
+        return self.proxy.connected and self._ok
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {"mesh_address": f"{self.addr:#06x}", "proxy_node": self.proxy.proxy_node}
+
+    @callback
+    def _on_conn(self) -> None:
+        if not self.proxy.connected:
+            self._ok = False
+        self.async_write_ha_state()
+
+    # ------------------------------------------------------------ status
+    def _set_lightness(self, lightness: int) -> None:
+        self._lightness = lightness or self._lightness
+        self._attr_is_on = lightness > 0
+        if lightness:
+            self._attr_brightness = max(1, round(lightness * 255 / 65535))
+
+    @callback
+    def _on_status(self, src: int, op: int, p: bytes) -> None:
+        if src != self.addr:
+            return
+        try:
+            if op == mc.OP_ONOFF_STATUS:
+                self._attr_is_on = bool(p[1] if len(p) >= 3 else p[0])
+            elif op == mc.OP_LIGHTNESS_STATUS:
+                present, = struct.unpack("<H", p[:2])
+                self._set_lightness(struct.unpack("<H", p[2:4])[0] if len(p) >= 5 else present)
+            elif op == mc.OP_CTL_STATUS:
+                lp, tp = struct.unpack("<HH", p[:4])
+                if len(p) >= 9:
+                    lp, tp = struct.unpack("<HH", p[4:8])
+                self._set_lightness(lp)
+                self._attr_color_temp_kelvin = tp
+            elif op == mc.OP_CTL_TEMP_STATUS:
+                tp, = struct.unpack("<H", p[:2])
+                if len(p) >= 9:
+                    tp, = struct.unpack("<H", p[4:6])
+                self._attr_color_temp_kelvin = tp
+            else:
+                return
+        except struct.error:
+            return
+        self._ok = True
+        if self.hass:
+            self.async_write_ha_state()
+
+    async def async_refresh(self) -> None:
+        net = self.proxy.net
+        if self._ctl and not self._range_known and not self._range_tried:
+            self._range_tried = True
+            try:
+                p = await net.request(self.addr, mc.encode_opcode(mc.OP_CTL_TEMP_RANGE_GET),
+                                      mc.OP_CTL_TEMP_RANGE_STATUS, retries=0)
+                lo, hi = struct.unpack("<HH", p[1:5])
+                if p[0] == 0 and 800 <= lo < hi <= 20000:
+                    self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin = lo, hi
+                    self._range_known = True
+                    await self.hass.async_add_executor_job(
+                        lambda: self.proxy.store.update_node(self.key, temp_range=[lo, hi]))
+            except (TimeoutError, ConnectionError, struct.error):
+                pass
+        try:
+            await net.request(self.addr, mc.encode_opcode(mc.OP_ONOFF_GET), mc.OP_ONOFF_STATUS)
+            if self._ctl:
+                await net.request(self.addr, mc.encode_opcode(mc.OP_CTL_GET), mc.OP_CTL_STATUS)
+            elif self._lightness_model:
+                await net.request(self.addr, mc.encode_opcode(mc.OP_LIGHTNESS_GET), mc.OP_LIGHTNESS_STATUS)
+        except (TimeoutError, ConnectionError) as err:
+            _LOGGER.debug("%s: refresh failed: %s", self.key, err)
+            self._ok = False
+            self.async_write_ha_state()
+
+    # ------------------------------------------------------------ commands
+    def _next_tid(self) -> int:
+        self._tid = (self._tid + 1) & 0xFF
+        return self._tid
+
+    async def _cmd(self, op: int, params: bytes, reply: int) -> None:
+        try:
+            await self.proxy.net.request(self.addr, mc.encode_opcode(op) + params, reply, timeout=4, retries=2)
+        except (TimeoutError, ConnectionError) as err:
+            raise HomeAssistantError(f"{self.name or self.key}: no answer from the mesh ({err})") from err
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        tr = _transition(kwargs)
+        lightness = None
+        if ATTR_BRIGHTNESS in kwargs:
+            lightness = max(1, round(kwargs[ATTR_BRIGHTNESS] * 65535 / 255))
+        kelvin = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
+        if self._ctl and kelvin is not None:
+            kelvin = max(self._attr_min_color_temp_kelvin, min(self._attr_max_color_temp_kelvin, int(kelvin)))
+            lv = lightness or self._lightness or 0xFFFF
+            await self._cmd(mc.OP_CTL_SET, struct.pack("<HHhB", lv, kelvin, 0, self._next_tid()) + tr, mc.OP_CTL_STATUS)
+        elif lightness is not None and (self._lightness_model or self._ctl):
+            await self._cmd(mc.OP_LIGHTNESS_SET, struct.pack("<HB", lightness, self._next_tid()) + tr,
+                            mc.OP_LIGHTNESS_STATUS)
+        else:
+            await self._cmd(mc.OP_ONOFF_SET, bytes([1, self._next_tid()]) + tr, mc.OP_ONOFF_STATUS)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._cmd(mc.OP_ONOFF_SET, bytes([0, self._next_tid()]) + _transition(kwargs), mc.OP_ONOFF_STATUS)

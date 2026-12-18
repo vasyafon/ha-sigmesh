@@ -1,0 +1,16 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "SIG Mesh Lights",
+        "description": "Path of the mesh state file (network keys and provisioned nodes), created by cli.py.",
+        "data": {"state_path": "State file"}
+      }
+    },
+    "error": {
+      "not_found": "State file not found.",
+      "invalid": "State file is not valid."
+    },
+    "abort": {"already_configured": "This mesh network is already configured."}
+  }
+}
