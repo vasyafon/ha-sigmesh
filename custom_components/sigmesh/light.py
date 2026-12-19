@@ -429,9 +429,9 @@ class MeshGroupLight(LightEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """"On" goes first as one broadcast, so all members react at once. Lights
-        keep their last brightness/temperature, so those are only sent when they
-        differ; an off light then glides to them (1 s) instead of every light
-        receiving three message types in a burst."""
+        keep their brightness/temperature while on, so those are only sent when they
+        differ. If any member was off they are always sent (a Tuya light may come
+        back with other values than it last reported); the off lights glide (1 s)."""
         tr = _transition(kwargs)
         if ATTR_COLOR_TEMP_KELVIN in kwargs:  # e.g. Adaptive Lighting asks for 2000 K
             kwargs[ATTR_COLOR_TEMP_KELVIN] = min(max(kwargs[ATTR_COLOR_TEMP_KELVIN], self.min_color_temp_kelvin),
@@ -440,13 +440,13 @@ class MeshGroupLight(LightEntity):
         on_now = [m for m in self.members if m.available]
         await self._broadcast(mc.OP_ONOFF_SET_UNACK, bytes([1, self._next_tid()]) + tr)
         adjust_tr = tr if ATTR_TRANSITION in kwargs or not was_off else _transition({ATTR_TRANSITION: 1})
-        if ATTR_BRIGHTNESS in kwargs and any(
-                m.brightness is None or abs(m.brightness - kwargs[ATTR_BRIGHTNESS]) > 1 for m in on_now):
+        if ATTR_BRIGHTNESS in kwargs and (was_off or any(
+                m.brightness is None or abs(m.brightness - kwargs[ATTR_BRIGHTNESS]) > 1 for m in on_now)):
             lightness = max(1, round(kwargs[ATTR_BRIGHTNESS] * 65535 / 255))
             await self._broadcast(mc.OP_LIGHTNESS_SET_UNACK, struct.pack("<HB", lightness, self._next_tid()) + adjust_tr)
         if (ATTR_COLOR_TEMP_KELVIN in kwargs and ColorMode.COLOR_TEMP in self.supported_color_modes
-                and any(m.color_temp_kelvin is None or abs(m.color_temp_kelvin - kwargs[ATTR_COLOR_TEMP_KELVIN]) > 30
-                        for m in on_now)):
+                and (was_off or any(m.color_temp_kelvin is None
+                                    or abs(m.color_temp_kelvin - kwargs[ATTR_COLOR_TEMP_KELVIN]) > 30 for m in on_now))):
             value = self.members[0]._kelvin_to_mesh(kwargs[ATTR_COLOR_TEMP_KELVIN])
             await self._broadcast(mc.OP_CTL_TEMP_SET_UNACK, struct.pack("<HhB", value, 0, self._next_tid()) + adjust_tr)
         self._after_command(kwargs, True)
